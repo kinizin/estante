@@ -49,27 +49,29 @@ export function novoRegistro(dados = {}) {
 }
 
 // Junta duas versões do mesmo registro. Os campos que você edita seguem
-// "atualizadoEm"; os que vêm da busca automática seguem "verificadoEm".
-// Assim uma busca feita num aparelho desatualizado não apaga o capítulo
-// que você marcou em outro. Em caso de empate, vale a versão "a".
+// "atualizadoEm". Os automáticos se completam: fica o maior último capítulo,
+// e uma busca feita num aparelho desatualizado não apaga o que você marcou.
+// Em caso de empate, vale a versão "a".
 // A mesma regra existe em apps-script/Codigo.gs.
 export function mesclar(a, b) {
   if (!a) return b;
   if (!b) return a;
   const usuario = b.atualizadoEm > a.atualizadoEm ? b : a;
-  let auto = b.verificadoEm > a.verificadoEm ? b : a;
   // Dados automáticos de outra obra (vínculo trocado) não são aproveitados.
-  if (!mesmaObra(auto, usuario)) auto = usuario;
+  if (!mesmaObra(usuario, usuario === a ? b : a)) return { ...usuario };
+  const [novo, velho] = b.verificadoEm > a.verificadoEm ? [b, a] : [a, b];
   return {
     ...usuario,
-    ultimoAuto: auto.ultimoAuto,
-    publicacao: auto.publicacao,
-    verificadoEm: auto.verificadoEm,
+    muId: novo.muId || velho.muId || '',
+    ultimoAuto: Math.max(a.ultimoAuto || 0, b.ultimoAuto || 0) || null,
+    publicacao: novo.publicacao || velho.publicacao || '',
+    verificadoEm: Math.max(a.verificadoEm, b.verificadoEm),
   };
 }
 
+// A obra é a escolhida por você; o código do MangaUpdates é preenchido depois.
 export const mesmaObra = (a, b) =>
-  ['muId', 'anilistId', 'mdId'].every((c) => String(a[c] || '') === String(b[c] || ''));
+  ['anilistId', 'mdId'].every((c) => String(a[c] || '') === String(b[c] || ''));
 
 export function ultimoCapitulo(r) {
   const maior = Math.max(r.ultimoAuto || 0, r.ultimoManual || 0);

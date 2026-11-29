@@ -79,71 +79,42 @@ async function buscarAnilist(termo) {
 
 // ---------- Busca ----------
 
-async function anilistPorIds(ids) {
-  if (!ids.length) return [];
-  const dados = await anilist(`query ($ids: [Int]) { Page(perPage: 50) {
-    media(id_in: $ids, type: MANGA) { id chapters status coverImage { large } } } }`, { ids: ids.map(Number) });
-  return dados.Page.media;
+export const traduzir = async (texto) => (await chamarScript('traduzir', { texto })).texto;
+
+// Alterna as duas listas, para o melhor resultado de cada uma aparecer no topo.
+function intercalar(a, b) {
+  const vistos = new Set();
+  const saida = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    for (const r of [a[i], b[i]]) {
+      if (r && !vistos.has(r.anilistId)) { vistos.add(r.anilistId); saida.push(r); }
+    }
+  }
+  return saida;
 }
 
-// Com o script configurado, junta o MangaDex (títulos em português) ao AniList (novels).
+// Procura no AniList pelo que foi digitado e pela tradução para o inglês.
 export async function buscar(termo) {
-  let doMangadex = [];
   let traduzido = '';
   let falha = '';
   if (temScript()) {
     try {
       const resposta = await chamarScript('buscar', { termo });
-      if (!resposta.versao) throw new Error('o script do Google está numa versão antiga');
+      if (!(resposta.versao >= 3)) throw new Error('o script do Google está numa versão antiga');
       traduzido = resposta.termoTraduzido;
-      doMangadex = resposta.resultados.map((r) => ({ ...r, fonte: 'MangaDex', generos: traduzirGeneros(r.generos) }));
     } catch (e) {
       falha = e.message;
     }
   }
-
-  let doAnilist = [];
-  try {
-    doAnilist = await buscarAnilist(termo);
-    if (!doAnilist.length && traduzido && traduzido.toLowerCase() !== termo.toLowerCase()) {
-      doAnilist = await buscarAnilist(traduzido);
-    }
-    // Capas das obras do MangaDex que também estão no AniList.
-    const capas = await anilistPorIds(doMangadex.map((r) => r.anilistId).filter(Boolean));
-    for (const r of doMangadex) {
-      r.capa = capas.find((m) => String(m.id) === r.anilistId)?.coverImage?.large || '';
-    }
-  } catch (e) {
-    if (!doMangadex.length) throw falha ? new Error(`${falha}. ${e.message}`) : e;
-  }
-
-  const repetidos = new Set(doMangadex.map((r) => r.anilistId).filter(Boolean));
-  return { resultados: [...doMangadex, ...doAnilist.filter((r) => !repetidos.has(r.anilistId))], falha };
+  const outro = traduzido && traduzido.toLowerCase() !== termo.toLowerCase() ? traduzido : '';
+  const [original, emIngles] = await Promise.all([buscarAnilist(termo), outro ? buscarAnilist(outro) : []]);
+  return { resultados: intercalar(original, emIngles), traduzido: outro, falha };
 }
 
-export const traduzir = async (texto) => (await chamarScript('traduzir', { texto })).texto;
-
-// Completa um resultado escolhido: sinopse em português, capa e último capítulo.
+// Completa um resultado escolhido com a sinopse em português.
 export async function detalhar(resultado) {
-  if (!temScript()) return resultado;
-  if (!resultado.mdId) {
-    if (!resultado.sinopse) return resultado;
-    return { ...resultado, sinopse: await traduzir(resultado.sinopse) };
-  }
-  const { obra } = await chamarScript('detalhes', { mdId: resultado.mdId, precisaCapa: !resultado.capa });
-  // O AniList costuma ter o total das obras concluídas que o MangaDex não tem completas.
-  let doAnilist = 0;
-  try {
-    const [m] = await anilistPorIds([obra.anilistId].filter(Boolean));
-    doAnilist = m?.chapters || 0;
-  } catch { /* fica só com o MangaDex */ }
-  return {
-    ...resultado,
-    ...obra,
-    capa: resultado.capa || obra.capa,
-    generos: traduzirGeneros(obra.generos),
-    ultimoAuto: Math.max(obra.ultimoAuto || 0, doAnilist) || null,
-  };
+  if (!temScript() || !resultado.sinopse) return resultado;
+  return { ...resultado, sinopse: await traduzir(resultado.sinopse) };
 }
 
 // ---------- Último capítulo ----------
@@ -156,49 +127,37 @@ function aplicarVerificacao(registro, dados) {
     if (!r || !mesmaObra(r, registro)) return null;
     return {
       ...r,
-      // Fica o maior número: as fontes não têm os mesmos capítulos.
+      // Fica o maior número: o atualizador do computador pode ter um mais recente.
       ultimoAuto: Math.max(r.ultimoAuto || 0, dados.ultimoAuto || 0) || null,
-      publicacao: dados.publicacao || r.publicacao,
+      publicacao: r.muId ? r.publicacao : dados.publicacao || r.publicacao,
       verificadoEm: Date.now(),
       sujo: true,
     };
   });
 }
 
+// O app consulta o AniList; o MangaUpdates é consultado pelo atualizador do computador.
 // Devolve quantos registros foram consultados.
-export async function atualizarCapitulos({ forcar = false, ids = null, progresso = () => {} } = {}) {
+export async function atualizarCapitulos({ forcar = false, ids = null } = {}) {
   const limite = Date.now() - INTERVALO;
   const alvos = (await banco.todos()).filter((r) =>
     !r.excluido
+    && r.anilistId
     && (ids ? ids.includes(r.id) : r.status !== 'abandonado')
     && (forcar || r.verificadoEm < limite));
-  const viaMangadex = temScript() ? alvos.filter((r) => r.mdId) : [];
-  const viaAnilist = alvos.filter((r) => r.anilistId);
-  const verificados = new Set();
-  let falhas = 0;
-
-  for (let i = 0; i < viaMangadex.length; i += 8) {
-    const lote = viaMangadex.slice(i, i + 8);
-    progresso(i, viaMangadex.length);
-    const { obras, erros } = await chamarScript('verificar', { ids: lote.map((r) => r.mdId) });
+  let feitos = 0;
+  for (let i = 0; i < alvos.length; i += 50) {
+    const lote = alvos.slice(i, i + 50);
+    const dados = await anilist(`query ($ids: [Int]) { Page(perPage: 50) {
+      media(id_in: $ids, type: MANGA) { id chapters status } } }`, { ids: lote.map((r) => Number(r.anilistId)) });
     for (const r of lote) {
-      if (obras[r.mdId]) { await aplicarVerificacao(r, obras[r.mdId]); verificados.add(r.id); }
-    }
-    falhas += erros?.length || 0;
-  }
-
-  for (let i = 0; i < viaAnilist.length; i += 50) {
-    const lote = viaAnilist.slice(i, i + 50);
-    const lista = await anilistPorIds(lote.map((r) => r.anilistId));
-    for (const r of lote) {
-      const m = lista.find((x) => String(x.id) === r.anilistId);
+      const m = dados.Page.media.find((x) => String(x.id) === r.anilistId);
       if (!m) continue;
-      // A situação informada pelo MangaDex, quando existe, tem prioridade.
-      await aplicarVerificacao(r, { ultimoAuto: m.chapters, publicacao: r.mdId ? '' : SITUACAO_ANILIST[m.status] });
-      verificados.add(r.id);
+      await aplicarVerificacao(r, { ultimoAuto: m.chapters, publicacao: SITUACAO_ANILIST[m.status] });
+      feitos++;
     }
   }
-  return { feitos: verificados.size, falhas };
+  return { feitos };
 }
 
 // ---------- Sincronização com a planilha ----------

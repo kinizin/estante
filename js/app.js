@@ -136,14 +136,12 @@ async function telaEstante() {
       botaoAtualizar.disabled = true;
       try {
         await rede.sincronizar();
-        const { feitos, falhas } = await rede.atualizarCapitulos({
-          forcar: true,
-          progresso: (n, total) => estado(`Buscando capítulos ${n}/${total}…`),
-        });
+        estado('Buscando capítulos…');
+        const { feitos } = await rede.atualizarCapitulos({ forcar: true });
         estado('');
         await sincronizarAgora();
         avisar(feitos
-          ? `${feitos} obra(s) verificada(s).${falhas ? ` ${falhas} falharam.` : ''}`
+          ? `${feitos} obra(s) verificada(s).`
           : 'Nenhuma obra com busca automática para verificar.');
         desenhar();
       } catch (e) {
@@ -202,23 +200,17 @@ async function telaBusca(alvo) {
       let obra = resultado;
       try {
         obra = await rede.detalhar(resultado);
-        // Capa grande demais para uma célula da planilha é reduzida aqui.
-        if (obra.capa?.startsWith('data:') && obra.capa.length > 45000) {
-          obra = { ...obra, capa: await prepararFoto(await (await fetch(obra.capa)).blob()) };
-        }
       } catch (e) {
-        avisar(`Salvo sem completar os dados: ${e.message}`);
-        if (obra.capa?.length > 45000) obra = { ...obra, capa: '' };
+        avisar(`Salvo com a sinopse sem tradução: ${e.message}`);
       }
       const dados = dadosDaBusca(obra);
       const agora = Date.now();
-      const verificadoEm = obra.detalhado || !obra.mdId ? agora : 0;
       let id = alvo?.id;
       if (alvo) {
         // Mantém o título e a capa que você já tinha.
-        await gravar(id, { ...dados, titulo: alvo.titulo, capa: alvo.capa || dados.capa, verificadoEm });
+        await gravar(id, { ...dados, titulo: alvo.titulo, capa: alvo.capa || dados.capa, verificadoEm: agora });
       } else {
-        const registro = novoRegistro({ ...dados, verificadoEm, sujo: true });
+        const registro = novoRegistro({ ...dados, verificadoEm: agora, sujo: true });
         id = registro.id;
         await banco.salvar(registro);
         agendarSync();
@@ -240,17 +232,17 @@ async function telaBusca(alvo) {
       campo.blur();
       lista.replaceChildren(h('p', { className: 'suave' }, 'Buscando…'));
       try {
-        const { resultados, falha } = await rede.buscar(termo);
+        const { resultados, traduzido, falha } = await rede.buscar(termo);
         const existentes = (await banco.todos()).filter((r) => !r.excluido);
         lista.replaceChildren(
-          falha ? h('p', { className: 'suave' }, `A busca em português falhou (${falha}). Mostrando o AniList.`) : '',
+          falha ? h('p', { className: 'suave' }, `Não foi possível traduzir a busca (${falha}).`) : '',
+          traduzido ? h('p', { className: 'suave' }, `Procurado também como "${traduzido}".`) : '',
           ...resultados.map((r) => {
-            const ja = !alvo && existentes.some((x) => (r.mdId && x.mdId === r.mdId) || (r.anilistId && x.anilistId === r.anilistId));
+            const ja = !alvo && existentes.some((x) => r.anilistId && x.anilistId === r.anilistId);
             return h('div', { className: 'resultado painel' },
               capa(r),
               h('div', {},
                 h('strong', {}, r.titulo),
-                r.tituloOriginal && r.tituloOriginal !== r.titulo && h('div', { className: 'suave' }, r.tituloOriginal),
                 h('div', { className: 'suave' }, [TIPOS[r.tipo], r.ano, r.fonte].filter(Boolean).join(' · '))),
               h('button', { disabled: ja, onclick: (ev) => escolher(r, ev.currentTarget) }, ja ? 'Na estante' : alvo ? 'Vincular' : 'Adicionar'));
           }),
@@ -265,7 +257,7 @@ async function telaBusca(alvo) {
   return h('div', { className: 'coluna' },
     h('h1', {}, alvo ? 'Vincular busca automática' : 'Adicionar obra'),
     !rede.temScript() && h('p', { className: 'suave' },
-      'Sem a planilha configurada, a busca usa só o AniList: sem títulos em português e sem o último capítulo de obras em lançamento.'),
+      'Sem a planilha configurada, a busca e a sinopse não são traduzidas.'),
     formulario,
     !alvo && h('div', { className: 'linha' }, h('button', {
       onclick: async () => {
@@ -303,9 +295,9 @@ async function telaObra(r) {
   }
   atualizarResumo();
 
-  const fontes = [r.mdId && 'MangaDex', r.anilistId && 'AniList', r.muId && 'MangaUpdates'].filter(Boolean).join(', ');
-  const automatico = Boolean(r.mdId || r.anilistId);
-  const site = ['MangaDex', 'AniList', 'MangaUpdates'].find((n) => r.link?.includes(`${n.toLowerCase()}.`));
+  const fontes = [r.anilistId && 'AniList', r.muId && 'MangaUpdates'].filter(Boolean).join(', ');
+  const automatico = Boolean(r.anilistId || r.muId);
+  const site = ['AniList', 'MangaUpdates'].find((n) => r.link?.includes(`${n.toLowerCase()}.`));
   const botaoTraduzir = rede.temScript() && r.sinopse && h('button', {
     onclick: async () => {
       botaoTraduzir.disabled = true;
@@ -319,7 +311,7 @@ async function telaObra(r) {
     },
   }, 'Traduzir sinopse');
   const botaoVerificar = h('button', {
-    disabled: !automatico || (!r.anilistId && !rede.temScript()),
+    disabled: !r.anilistId,
     onclick: async () => {
       botaoVerificar.disabled = true;
       try {
@@ -477,10 +469,11 @@ async function telaAjustes() {
         await rede.trocarDestino(destino.url, destino.chave);
         await rede.sincronizar();
         estado('Sincronizado');
-        if (!teste.versao) situacao.textContent = 'Planilha sincronizada, mas o script é de uma versão antiga. Atualize-o para buscar em português.';
-        else situacao.textContent = teste.mangadex
-          ? 'Conectado. Planilha sincronizada e MangaDex respondendo.'
-          : `Planilha sincronizada, mas o MangaDex não respondeu: ${teste.detalhe}`;
+        if (!teste.versao) situacao.textContent = 'Planilha sincronizada, mas o script é de uma versão antiga. Atualize-o.';
+        else if (teste.versao < 3) situacao.textContent = 'Planilha sincronizada, mas o script é de uma versão antiga. Atualize-o.';
+        else situacao.textContent = teste.traducao
+          ? 'Conectado. Planilha sincronizada e tradução funcionando.'
+          : `Planilha sincronizada, mas a tradução falhou: ${teste.detalhe}`;
       } catch (erro) {
         situacao.textContent = erro.message;
       } finally {
@@ -496,7 +489,6 @@ async function telaAjustes() {
       h('div', { className: 'linha' }, botao),
       situacao),
     h('p', { className: 'suave' }, 'Dados das obras fornecidos por ',
-      h('a', { href: 'https://mangadex.org', target: '_blank', rel: 'noopener noreferrer' }, 'MangaDex'), ', ',
       h('a', { href: 'https://www.mangaupdates.com', target: '_blank', rel: 'noopener noreferrer' }, 'MangaUpdates'), ' e ',
       h('a', { href: 'https://anilist.co', target: '_blank', rel: 'noopener noreferrer' }, 'AniList'), '.'));
 }
