@@ -16,7 +16,8 @@ const GENEROS_PT = {
   'Sci-fi': 'Ficção científica', 'Sci-Fi': 'Ficção científica', 'Slice of Life': 'Cotidiano',
   Supernatural: 'Sobrenatural', Thriller: 'Suspense', Sports: 'Esportes', Historical: 'Histórico',
   'Martial Arts': 'Artes marciais', 'School Life': 'Vida escolar', Tragedy: 'Tragédia',
-  'Mature': 'Adulto', Music: 'Música', 'Gender Bender': 'Troca de gênero', 'Mahou Shoujo': 'Garota mágica',
+  'Mature': 'Adulto', Medical: 'Médico', Crime: 'Crime', Superhero: 'Super-herói', Philosophical: 'Filosófico',
+  "Boys' Love": 'Romance entre homens', "Girls' Love": 'Romance entre mulheres', 'Magical Girls': 'Garota mágica', Music: 'Música', 'Gender Bender': 'Troca de gênero', 'Mahou Shoujo': 'Garota mágica',
 };
 
 export const traduzirGeneros = (lista) => (lista || []).map((g) => GENEROS_PT[g] || g);
@@ -36,6 +37,7 @@ export function novoRegistro(dados = {}) {
     capa: '',
     muId: '',
     anilistId: '',
+    mdId: '',
     link: '',
     publicacao: '',
     verificadoEm: 0,
@@ -57,9 +59,7 @@ export function mesclar(a, b) {
   const usuario = b.atualizadoEm > a.atualizadoEm ? b : a;
   let auto = b.verificadoEm > a.verificadoEm ? b : a;
   // Dados automáticos de outra obra (vínculo trocado) não são aproveitados.
-  if (String(auto.muId) !== String(usuario.muId) || String(auto.anilistId) !== String(usuario.anilistId)) {
-    auto = usuario;
-  }
+  if (!mesmaObra(auto, usuario)) auto = usuario;
   return {
     ...usuario,
     ultimoAuto: auto.ultimoAuto,
@@ -67,6 +67,9 @@ export function mesclar(a, b) {
     verificadoEm: auto.verificadoEm,
   };
 }
+
+export const mesmaObra = (a, b) =>
+  ['muId', 'anilistId', 'mdId'].every((c) => String(a[c] || '') === String(b[c] || ''));
 
 export function ultimoCapitulo(r) {
   const maior = Math.max(r.ultimoAuto || 0, r.ultimoManual || 0);

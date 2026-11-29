@@ -187,7 +187,7 @@ async function telaEstante() {
 
 // ---------- Adicionar e vincular ----------
 
-const CAMPOS_DA_BUSCA = ['titulo', 'tipo', 'capa', 'sinopse', 'generos', 'link', 'muId', 'anilistId', 'ultimoAuto', 'publicacao'];
+const CAMPOS_DA_BUSCA = ['titulo', 'tipo', 'capa', 'sinopse', 'generos', 'link', 'muId', 'anilistId', 'mdId', 'ultimoAuto', 'publicacao'];
 const dadosDaBusca = (obra) => Object.fromEntries(CAMPOS_DA_BUSCA.map((c) => [c, obra[c] ?? (c === 'ultimoAuto' ? null : '')]));
 
 // Com "alvo", em vez de criar um registro, liga o que já existe à obra escolhida.
@@ -200,12 +200,19 @@ async function telaBusca(alvo) {
     botao.textContent = 'Carregando…';
     try {
       let obra = resultado;
-      try { obra = await rede.detalhar(resultado); } catch (e) {
-        avisar(`Salvo sem o último capítulo: ${e.message}`);
+      try {
+        obra = await rede.detalhar(resultado);
+        // Capa grande demais para uma célula da planilha é reduzida aqui.
+        if (obra.capa?.startsWith('data:') && obra.capa.length > 45000) {
+          obra = { ...obra, capa: await prepararFoto(await (await fetch(obra.capa)).blob()) };
+        }
+      } catch (e) {
+        avisar(`Salvo sem completar os dados: ${e.message}`);
+        if (obra.capa?.length > 45000) obra = { ...obra, capa: '' };
       }
       const dados = dadosDaBusca(obra);
       const agora = Date.now();
-      const verificadoEm = obra.detalhado || !obra.muId ? agora : 0;
+      const verificadoEm = obra.detalhado || !obra.mdId ? agora : 0;
       let id = alvo?.id;
       if (alvo) {
         // Mantém o título e a capa que você já tinha.
@@ -236,13 +243,14 @@ async function telaBusca(alvo) {
         const { resultados, falha } = await rede.buscar(termo);
         const existentes = (await banco.todos()).filter((r) => !r.excluido);
         lista.replaceChildren(
-          falha ? h('p', { className: 'suave' }, `O MangaUpdates não respondeu (${falha}). Mostrando o AniList.`) : '',
+          falha ? h('p', { className: 'suave' }, `A busca em português falhou (${falha}). Mostrando o AniList.`) : '',
           ...resultados.map((r) => {
-            const ja = !alvo && existentes.some((x) => (r.muId && x.muId === r.muId) || (r.anilistId && x.anilistId === r.anilistId));
+            const ja = !alvo && existentes.some((x) => (r.mdId && x.mdId === r.mdId) || (r.anilistId && x.anilistId === r.anilistId));
             return h('div', { className: 'resultado painel' },
               capa(r),
               h('div', {},
                 h('strong', {}, r.titulo),
+                r.tituloOriginal && r.tituloOriginal !== r.titulo && h('div', { className: 'suave' }, r.tituloOriginal),
                 h('div', { className: 'suave' }, [TIPOS[r.tipo], r.ano, r.fonte].filter(Boolean).join(' · '))),
               h('button', { disabled: ja, onclick: (ev) => escolher(r, ev.currentTarget) }, ja ? 'Na estante' : alvo ? 'Vincular' : 'Adicionar'));
           }),
@@ -257,7 +265,7 @@ async function telaBusca(alvo) {
   return h('div', { className: 'coluna' },
     h('h1', {}, alvo ? 'Vincular busca automática' : 'Adicionar obra'),
     !rede.temScript() && h('p', { className: 'suave' },
-      'Sem a planilha configurada, a busca usa só o AniList, que não informa o último capítulo de obras em lançamento.'),
+      'Sem a planilha configurada, a busca usa só o AniList: sem títulos em português e sem o último capítulo de obras em lançamento.'),
     formulario,
     !alvo && h('div', { className: 'linha' }, h('button', {
       onclick: async () => {
@@ -295,9 +303,23 @@ async function telaObra(r) {
   }
   atualizarResumo();
 
-  const automatico = Boolean(r.muId || r.anilistId);
+  const fontes = [r.mdId && 'MangaDex', r.anilistId && 'AniList', r.muId && 'MangaUpdates'].filter(Boolean).join(', ');
+  const automatico = Boolean(r.mdId || r.anilistId);
+  const site = ['MangaDex', 'AniList', 'MangaUpdates'].find((n) => r.link?.includes(`${n.toLowerCase()}.`));
+  const botaoTraduzir = rede.temScript() && r.sinopse && h('button', {
+    onclick: async () => {
+      botaoTraduzir.disabled = true;
+      try {
+        await gravar(r.id, { sinopse: await rede.traduzir(r.sinopse) });
+        desenhar();
+      } catch (e) {
+        avisar(e.message === 'Ação desconhecida.' ? 'Atualize o script do Google para traduzir.' : e.message);
+        botaoTraduzir.disabled = false;
+      }
+    },
+  }, 'Traduzir sinopse');
   const botaoVerificar = h('button', {
-    disabled: !automatico || (Boolean(r.muId) && !rede.temScript()),
+    disabled: !automatico || (!r.anilistId && !rede.temScript()),
     onclick: async () => {
       botaoVerificar.disabled = true;
       try {
@@ -316,7 +338,7 @@ async function telaObra(r) {
     h('div', { className: 'coluna' },
       capa(r),
       enderecoSeguro(r.link) && h('a', { className: 'botao', href: r.link, target: '_blank', rel: 'noopener noreferrer' },
-        r.muId ? 'Ver no MangaUpdates' : 'Ver no AniList')),
+        site ? `Ver no ${site}` : 'Ver na fonte')),
     h('div', { className: 'coluna' },
       h('h1', {}, r.titulo),
       h('div', { className: 'generos' }, h('span', {}, TIPOS[r.tipo] || r.tipo), r.generos.map((g) => h('span', {}, g))),
@@ -333,7 +355,7 @@ async function telaObra(r) {
       h('section', { className: 'painel' },
         h('h2', {}, `Último capítulo: ${ultimoCapitulo(r) ?? '?'}`),
         h('p', { className: 'suave' }, automatico
-          ? `Busca automática: ${r.ultimoAuto ?? 'sem número'} (${r.muId ? 'MangaUpdates' : 'AniList'}, ${quando(r.verificadoEm)})`
+          ? `Busca automática: ${r.ultimoAuto ?? 'sem número'} (${fontes}, ${quando(r.verificadoEm)})`
           : 'Esta obra não está ligada à busca automática.'),
         r.publicacao && h('p', { className: 'suave texto' }, `Publicação: ${r.publicacao}`),
         h('label', {}, 'Informar manualmente (vale o maior número)',
@@ -346,6 +368,7 @@ async function telaObra(r) {
           h('a', { className: 'botao', href: `#/vincular/${r.id}` }, automatico ? 'Trocar vínculo' : 'Vincular'))),
       h('h2', {}, 'Sinopse'),
       h('p', { className: 'texto' }, r.sinopse || 'Sem sinopse.'),
+      botaoTraduzir && h('div', { className: 'linha' }, botaoTraduzir),
       h('div', { className: 'linha' },
         h('a', { className: 'botao', href: `#/editar/${r.id}` }, 'Editar dados e capa'),
         h('button', {
@@ -454,9 +477,10 @@ async function telaAjustes() {
         await rede.trocarDestino(destino.url, destino.chave);
         await rede.sincronizar();
         estado('Sincronizado');
-        situacao.textContent = teste.mangaupdates
-          ? 'Conectado. Planilha sincronizada e MangaUpdates respondendo.'
-          : `Planilha sincronizada, mas o MangaUpdates não respondeu: ${teste.detalhe}`;
+        if (!teste.versao) situacao.textContent = 'Planilha sincronizada, mas o script é de uma versão antiga. Atualize-o para buscar em português.';
+        else situacao.textContent = teste.mangadex
+          ? 'Conectado. Planilha sincronizada e MangaDex respondendo.'
+          : `Planilha sincronizada, mas o MangaDex não respondeu: ${teste.detalhe}`;
       } catch (erro) {
         situacao.textContent = erro.message;
       } finally {
@@ -472,6 +496,7 @@ async function telaAjustes() {
       h('div', { className: 'linha' }, botao),
       situacao),
     h('p', { className: 'suave' }, 'Dados das obras fornecidos por ',
+      h('a', { href: 'https://mangadex.org', target: '_blank', rel: 'noopener noreferrer' }, 'MangaDex'), ', ',
       h('a', { href: 'https://www.mangaupdates.com', target: '_blank', rel: 'noopener noreferrer' }, 'MangaUpdates'), ' e ',
       h('a', { href: 'https://anilist.co', target: '_blank', rel: 'noopener noreferrer' }, 'AniList'), '.'));
 }
