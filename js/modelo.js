@@ -84,6 +84,14 @@ export function capitulosNovos(r) {
   return Math.max(0, Math.round((ultimo - (r.atual || 0)) * 10) / 10);
 }
 
+// Porcentagem lida, ou nulo quando o último capítulo é desconhecido.
+// Arredonda para baixo: só chega a 100 quando não falta nada.
+export function progresso(r) {
+  const ultimo = ultimoCapitulo(r);
+  if (ultimo === null) return null;
+  return Math.min(100, Math.floor(((r.atual || 0) / ultimo) * 100));
+}
+
 export function lerNumero(texto) {
   const limpo = String(texto ?? '').trim().replace(',', '.');
   if (limpo === '') return null;

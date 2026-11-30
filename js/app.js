@@ -1,12 +1,15 @@
 import * as banco from './banco.js';
 import * as rede from './rede.js';
 import {
-  TIPOS, SITUACOES, novoRegistro, ultimoCapitulo, capitulosNovos, lerNumero,
+  TIPOS, SITUACOES, novoRegistro, ultimoCapitulo, capitulosNovos, progresso, lerNumero,
 } from './modelo.js';
+import { icone } from './icones.js';
 
 const { config } = banco;
 const tela = document.getElementById('tela');
-const filtros = { texto: '', status: 'lendo', tipo: '', ordem: 'novos' };
+const filtros = { texto: '', status: '', tipo: '', ordem: 'novos' };
+const filtroDoPainel = { texto: '' };
+let focarBusca = false;
 
 // ---------- Ajudantes de tela ----------
 
@@ -36,16 +39,24 @@ const estado = (texto) => { document.getElementById('estado').textContent = text
 const quando = (ms) => (ms ? new Date(ms).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : 'nunca');
 const enderecoSeguro = (url) => /^https?:\/\//i.test(url || '');
 
+function imagemDaCapa(r, props = {}) {
+  if (!enderecoSeguro(r.capa) && !r.capa?.startsWith('data:image/')) return null;
+  return h('img', {
+    src: r.capa, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer',
+    onerror: (e) => e.target.remove(), ...props,
+  });
+}
+
 function capa(r, selo) {
-  const caixa = h('div', { className: 'capa' }, h('span', {}, r.titulo || 'Sem capa'));
-  if (enderecoSeguro(r.capa) || r.capa?.startsWith('data:image/')) {
-    caixa.append(h('img', {
-      src: r.capa, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer',
-      onerror: (e) => e.target.remove(),
-    }));
-  }
+  const caixa = h('div', { className: 'capa' }, h('span', {}, r.titulo || 'Sem capa'), imagemDaCapa(r));
   if (selo) caixa.append(h('b', { className: 'selo' }, selo));
   return caixa;
+}
+
+function trilho(r) {
+  const barra = h('i');
+  barra.style.width = `${progresso(r) ?? 0}%`;
+  return h('span', { className: 'trilho' }, barra);
 }
 
 const opcoes = (mapa, escolhido) =>
@@ -61,7 +72,7 @@ async function sincronizarAgora({ silencioso = true } = {}) {
   try {
     const recebidos = await rede.sincronizar();
     estado('Sincronizado');
-    if (recebidos) redesenhar();
+    if (recebidos) { atualizarMenu(); redesenhar(); }
   } catch (e) {
     estado('Falha ao sincronizar');
     if (!silencioso) avisar(e.message);
@@ -85,55 +96,76 @@ function redesenhar() {
 async function gravar(id, mudancas) {
   await banco.editar(id, mudancas);
   agendarSync();
+  await atualizarMenu();
 }
 
-// ---------- Estante ----------
+const ativos = async () => (await banco.todos()).filter((r) => !r.excluido);
 
-async function telaEstante() {
-  const registros = (await banco.todos()).filter((r) => !r.excluido);
-  const grade = h('div', { className: 'grade' });
-  const vazio = h('div', { className: 'vazio' });
+// ---------- Peças das listas ----------
 
-  function preencher() {
-    const termo = filtros.texto.trim().toLowerCase();
-    const ordenar = {
-      novos: (a, b) => (capitulosNovos(b) > 0) - (capitulosNovos(a) > 0) || b.atualizadoEm - a.atualizadoEm,
-      recentes: (a, b) => b.atualizadoEm - a.atualizadoEm,
-      titulo: (a, b) => a.titulo.localeCompare(b.titulo, 'pt-BR'),
-    }[filtros.ordem];
-    const lista = registros
-      .filter((r) => (!filtros.status || r.status === filtros.status)
-        && (!filtros.tipo || r.tipo === filtros.tipo)
-        && (!termo || `${r.titulo} ${r.generos.join(' ')}`.toLowerCase().includes(termo)))
-      .sort(ordenar);
+const combina = (r, texto) => {
+  const termo = texto.trim().toLowerCase();
+  return !termo || `${r.titulo} ${r.generos.join(' ')}`.toLowerCase().includes(termo);
+};
+const comNovidadesPrimeiro = (a, b) => (capitulosNovos(b) > 0) - (capitulosNovos(a) > 0) || b.atualizadoEm - a.atualizadoEm;
 
-    grade.replaceChildren(...lista.map((r) => {
-      const novos = capitulosNovos(r);
-      return h('div', { className: 'item' },
-        h('a', { className: 'cartao', href: `#/obra/${r.id}` },
-          capa(r, novos ? `+${novos}` : ''),
-          h('strong', {}, r.titulo),
-          h('small', {}, `${TIPOS[r.tipo] || r.tipo} · Cap. ${r.atual} de ${ultimoCapitulo(r) ?? '?'}`)),
-        r.status === 'lendo' && h('button', {
-          className: 'mais-um',
-          'aria-label': `Marcar mais um capítulo lido de ${r.titulo}`,
-          onclick: async () => {
-            const salvo = await banco.alterar(r.id, (x) => ({ ...x, atual: Math.floor(x.atual) + 1, atualizadoEm: Date.now(), sujo: true }));
-            Object.assign(r, salvo);
-            agendarSync();
-            preencher();
-          },
-        }, '+1 capítulo'));
-    }));
-    vazio.hidden = lista.length > 0;
-    vazio.textContent = registros.length
-      ? 'Nada encontrado com esses filtros.'
-      : 'Sua estante está vazia. Toque em "Adicionar" para começar.';
-  }
+// Marca o próximo capítulo e atualiza o registro que está na tela.
+async function marcarProximo(r) {
+  const salvo = await banco.alterar(r.id, (x) => ({ ...x, atual: Math.floor(x.atual) + 1, atualizadoEm: Date.now(), sujo: true }));
+  Object.assign(r, salvo);
+  agendarSync();
+}
 
-  const botaoAtualizar = h('button', {
+function botaoMarcar(r, depois) {
+  return h('button', {
+    type: 'button',
+    className: 'marcar',
+    title: `Marcar capítulo ${Math.floor(r.atual) + 1}`,
+    'aria-label': `Marcar capítulo ${Math.floor(r.atual) + 1} de ${r.titulo} como lido`,
+    onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      await marcarProximo(r);
+      depois();
+    },
+  }, icone('check'));
+}
+
+function cartaoProximo(r, depois) {
+  const ultimo = ultimoCapitulo(r);
+  const novos = capitulosNovos(r);
+  const emDia = ultimo !== null && !novos;
+  return h('div', { className: 'proximo', 'data-id': r.id },
+    h('a', { className: 'proximo-obra', href: `#/obra/${r.id}` },
+      capa(r),
+      h('span', { className: 'proximo-texto' },
+        h('strong', {}, r.titulo),
+        h('small', {}, TIPOS[r.tipo] || r.tipo),
+        h('em', {}, emDia ? 'Em dia' : `Próximo: cap. ${Math.floor(r.atual) + 1}`),
+        trilho(r),
+        h('small', {}, ultimo === null ? `Cap. ${r.atual} · último desconhecido`
+          : novos ? `${r.atual} de ${ultimo} · faltam ${novos}` : `${r.atual} de ${ultimo}`))),
+    botaoMarcar(r, depois));
+}
+
+function poster(r, { selo = false, depois } = {}) {
+  const novos = capitulosNovos(r);
+  return h('div', { className: 'item', 'data-id': r.id },
+    h('a', { className: 'cartao', href: `#/obra/${r.id}`, title: r.titulo },
+      capa(r, selo && novos ? `+${novos}` : ''),
+      trilho(r),
+      h('strong', {}, r.titulo),
+      selo && h('small', {}, `Cap. ${r.atual} de ${ultimoCapitulo(r) ?? '?'}`)),
+    depois && r.status === 'lendo' && h('div', { className: 'sobre-capa' }, botaoMarcar(r, depois)));
+}
+
+// Depois de redesenhar um item, devolve o foco ao botão dele (uso pelo teclado).
+const focarMarcar = (caixa, id) => caixa.querySelector(`[data-id="${CSS.escape(id)}"] .marcar`)?.focus({ preventScroll: true });
+
+function botaoAtualizar() {
+  const botao = h('button', {
+    className: 'ligacao',
     onclick: async () => {
-      botaoAtualizar.disabled = true;
+      botao.disabled = true;
       try {
         await rede.sincronizar();
         estado('Buscando capítulos…');
@@ -147,35 +179,137 @@ async function telaEstante() {
       } catch (e) {
         estado('');
         avisar(e.message);
-        botaoAtualizar.disabled = false;
+        botao.disabled = false;
       }
     },
   }, 'Atualizar capítulos');
+  return botao;
+}
 
+const estanteVazia = () => h('div', { className: 'vazio' },
+  h('p', {}, 'Sua estante está vazia.'),
+  h('a', { className: 'botao principal', href: '#/adicionar' }, 'Adicionar a primeira obra'));
+
+// ---------- Painel ----------
+
+async function telaPainel() {
+  const registros = await ativos();
+  // A ordem é definida ao abrir, para os cartões não trocarem de lugar enquanto você marca.
+  const lendo = registros.filter((r) => r.status === 'lendo').sort(comNovidadesPrimeiro);
+  const recentes = [...registros].sort((a, b) => b.atualizadoEm - a.atualizadoEm);
+
+  const numeros = h('div', { className: 'numeros' });
+  const proximos = h('div', { className: 'proximos' });
+  const estante = h('div', { className: 'grade' });
+  const semProximos = h('p', { className: 'vazio' });
+  const verLendo = h('a', { className: 'ligacao', href: '#/estante/lendo' });
+  const parteEstante = h('div', { className: 'secao' }, h('h2', {}, 'Sua estante'), h('a', { className: 'ligacao', href: '#/estante' }, 'Ver todas'));
+
+  function pintar() {
+    const soma = (lista, f) => Math.floor(lista.reduce((s, r) => s + f(r), 0)).toLocaleString('pt-BR');
+    numeros.replaceChildren(...[
+      [registros.length.toLocaleString('pt-BR'), 'obras na estante', 'total'],
+      [lendo.length.toLocaleString('pt-BR'), 'em leitura'],
+      [soma(lendo, capitulosNovos), 'capítulos para ler'],
+      [soma(registros, (r) => r.atual || 0), 'capítulos lidos'],
+    ].map(([valor, rotulo, classe = '']) => h('div', { className: `numero ${classe}` }, h('strong', {}, valor), h('span', {}, rotulo))));
+
+    const achados = lendo.filter((r) => combina(r, filtroDoPainel.texto));
+    const limite = filtroDoPainel.texto.trim() ? achados.length : 12;
+    proximos.replaceChildren(...achados.slice(0, limite).map((r) => cartaoProximo(r, () => { pintar(); focarMarcar(proximos, r.id); })));
+    semProximos.hidden = achados.length > 0;
+    semProximos.textContent = lendo.length ? 'Nenhuma obra em leitura com esse filtro.' : 'Nenhuma obra em leitura. Mude a situação de uma obra para "Lendo".';
+    verLendo.hidden = achados.length <= limite;
+    verLendo.textContent = `Ver todas as ${achados.length} em leitura`;
+
+    const naEstante = recentes.filter((r) => combina(r, filtroDoPainel.texto)).slice(0, 16);
+    estante.replaceChildren(...naEstante.map((r) => poster(r)));
+    parteEstante.hidden = !naEstante.length;
+  }
+
+  const filtro = h('input', {
+    type: 'search', placeholder: 'Filtrar por título ou gênero', value: filtroDoPainel.texto,
+    'aria-label': 'Filtrar por título ou gênero',
+    oninput: (e) => { filtroDoPainel.texto = e.target.value; pintar(); },
+  });
+  // No celular o filtro do painel não aparece; a lupa leva à busca da estante.
+  if (!matchMedia('(min-width: 641px)').matches) filtroDoPainel.texto = '';
+
+  const topo = h('div', { className: 'cabecalho do-painel' }, h('h1', {}, 'Painel'), registros.length > 0 && filtro);
+  if (!registros.length) return [topo, estanteVazia()];
+
+  pintar();
+  return [
+    topo,
+    numeros,
+    h('div', { className: 'secao' }, h('h2', {}, 'Próximos capítulos'), botaoAtualizar()),
+    proximos,
+    semProximos,
+    verLendo,
+    parteEstante,
+    estante,
+  ];
+}
+
+// ---------- Estante ----------
+
+async function telaEstante(status) {
+  filtros.status = Object.hasOwn(SITUACOES, status || '') ? status : '';
+  const registros = await ativos();
+  const grade = h('div', { className: 'grade' });
+  const vazio = h('p', { className: 'vazio' });
+  let ordem = [];
+
+  function ordenar() {
+    ordem = [...registros].sort({
+      novos: comNovidadesPrimeiro,
+      recentes: (a, b) => b.atualizadoEm - a.atualizadoEm,
+      titulo: (a, b) => a.titulo.localeCompare(b.titulo, 'pt-BR'),
+    }[filtros.ordem]);
+  }
+
+  function preencher() {
+    const lista = ordem.filter((r) => (!filtros.status || r.status === filtros.status)
+      && (!filtros.tipo || r.tipo === filtros.tipo)
+      && combina(r, filtros.texto));
+    grade.replaceChildren(...lista.map((r) => poster(r, {
+      selo: true,
+      depois: () => { preencher(); focarMarcar(grade, r.id); },
+    })));
+    vazio.hidden = lista.length > 0;
+    vazio.textContent = 'Nada encontrado com esses filtros.';
+  }
+
+  const campo = h('input', {
+    type: 'search', id: 'busca-estante', placeholder: 'Filtrar por título ou gênero', value: filtros.texto,
+    'aria-label': 'Filtrar por título ou gênero',
+    oninput: (e) => { filtros.texto = e.target.value; preencher(); },
+  });
   const chips = h('div', { className: 'chips' },
     Object.entries({ '': 'Todos', ...SITUACOES }).map(([valor, rotulo]) => h('button', {
       'aria-pressed': String(filtros.status === valor),
       onclick: (e) => {
         filtros.status = valor;
         for (const b of chips.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
+        // Troca o endereço sem redesenhar a tela.
+        history.replaceState(null, '', valor ? `#/estante/${valor}` : '#/estante');
+        atualizarMenu();
         preencher();
       },
     }, rotulo)));
 
+  const topo = h('div', { className: 'cabecalho' }, h('h1', {}, 'Estante'), registros.length > 0 && botaoAtualizar());
+  if (!registros.length) return [topo, estanteVazia()];
+
+  ordenar();
   preencher();
   return [
+    topo,
     h('div', { className: 'barra' },
-      h('a', { className: 'botao principal', href: '#/adicionar' }, 'Adicionar'),
-      botaoAtualizar),
-    h('div', { className: 'barra' },
-      h('input', {
-        type: 'search', placeholder: 'Filtrar por título ou gênero', value: filtros.texto,
-        'aria-label': 'Filtrar por título ou gênero',
-        oninput: (e) => { filtros.texto = e.target.value; preencher(); },
-      }),
+      campo,
       h('select', { 'aria-label': 'Tipo', onchange: (e) => { filtros.tipo = e.target.value; preencher(); } },
         opcoes({ '': 'Todos os tipos', ...TIPOS }, filtros.tipo)),
-      h('select', { 'aria-label': 'Ordem', onchange: (e) => { filtros.ordem = e.target.value; preencher(); } },
+      h('select', { 'aria-label': 'Ordem', onchange: (e) => { filtros.ordem = e.target.value; ordenar(); preencher(); } },
         opcoes({ novos: 'Com novidades primeiro', recentes: 'Alterados recentemente', titulo: 'Título (A–Z)' }, filtros.ordem))),
     chips,
     grade,
@@ -254,7 +388,7 @@ async function telaBusca(alvo) {
     },
   }, campo, h('button', { className: 'principal', type: 'submit' }, 'Buscar'));
 
-  return h('div', { className: 'coluna' },
+  return h('div', { className: 'coluna estreita' },
     h('h1', {}, alvo ? 'Vincular busca automática' : 'Adicionar obra'),
     !rede.temScript() && h('p', { className: 'suave' },
       'Sem a planilha configurada, a busca e a sinopse não são traduzidas.'),
@@ -281,19 +415,28 @@ async function telaObra(r) {
       mudar({ atual: n });
     },
   });
-  const resumo = h('p', { className: 'suave' });
-  const atualizarResumo = () => {
+  const concluido = h('span');
+  const restante = h('span');
+  const barra = h('div');
+  const botaoProximo = h('button', { className: 'principal', onclick: () => mudar({ atual: Math.floor(r.atual) + 1 }) });
+  const botaoEmDia = h('button', { onclick: () => mudar({ atual: ultimoCapitulo(r) }) }, 'Marcar como em dia');
+
+  const atualizarProgresso = () => {
     const novos = capitulosNovos(r);
-    resumo.textContent = ultimoCapitulo(r) === null ? 'Último capítulo ainda desconhecido.'
-      : novos ? `Faltam ${novos} capítulo(s).` : 'Você está em dia.';
+    const feito = progresso(r);
+    concluido.replaceChildren(...(feito === null ? ['Último capítulo ainda desconhecido'] : [h('b', {}, `${feito}%`), ' concluído']));
+    restante.replaceChildren(...(feito === null ? [] : novos ? ['faltam ', h('b', {}, String(novos))] : ['Você está em dia']));
+    barra.replaceChildren(trilho(r));
+    botaoProximo.textContent = `Marcar capítulo ${Math.floor(r.atual) + 1}`;
+    botaoEmDia.hidden = !novos;
   };
   async function mudar(mudancas) {
     Object.assign(r, mudancas);
     campoAtual.value = String(r.atual);
-    atualizarResumo();
+    atualizarProgresso();
     await gravar(r.id, mudancas);
   }
-  atualizarResumo();
+  atualizarProgresso();
 
   const fontes = [r.anilistId && 'AniList', r.muId && 'MangaUpdates'].filter(Boolean).join(', ');
   const automatico = Boolean(r.anilistId || r.muId);
@@ -326,51 +469,57 @@ async function telaObra(r) {
     },
   }, 'Verificar agora');
 
-  return h('div', { className: 'detalhe' },
-    h('div', { className: 'coluna' },
+  return h('div', { className: 'obra' },
+    h('div', { className: 'destaque' },
+      imagemDaCapa(r, { className: 'fundo' }),
       capa(r),
-      enderecoSeguro(r.link) && h('a', { className: 'botao', href: r.link, target: '_blank', rel: 'noopener noreferrer' },
-        site ? `Ver no ${site}` : 'Ver na fonte')),
-    h('div', { className: 'coluna' },
-      h('h1', {}, r.titulo),
-      h('div', { className: 'generos' }, h('span', {}, TIPOS[r.tipo] || r.tipo), r.generos.map((g) => h('span', {}, g))),
-      h('section', { className: 'painel' },
-        h('h2', {}, 'Capítulo atual'),
-        h('div', { className: 'contador' },
-          h('button', { 'aria-label': 'Voltar um capítulo', onclick: () => mudar({ atual: Math.max(0, Math.ceil(r.atual) - 1) }) }, '−'),
-          campoAtual,
-          h('button', { 'aria-label': 'Avançar um capítulo', onclick: () => mudar({ atual: Math.floor(r.atual) + 1 }) }, '+')),
-        resumo,
-        ultimoCapitulo(r) !== null && h('button', { onclick: () => mudar({ atual: ultimoCapitulo(r) }) }, 'Marcar como em dia'),
-        h('label', {}, 'Situação',
-          h('select', { onchange: (e) => mudar({ status: e.target.value }) }, opcoes(SITUACOES, r.status)))),
-      h('section', { className: 'painel' },
-        h('h2', {}, `Último capítulo: ${ultimoCapitulo(r) ?? '?'}`),
-        h('p', { className: 'suave' }, automatico
-          ? `Busca automática: ${r.ultimoAuto ?? 'sem número'} (${fontes}, ${quando(r.verificadoEm)})`
-          : 'Esta obra não está ligada à busca automática.'),
-        r.publicacao && h('p', { className: 'suave texto' }, `Publicação: ${r.publicacao}`),
-        h('label', {}, 'Informar manualmente (vale o maior número)',
-          h('input', {
-            inputMode: 'decimal', value: r.ultimoManual ?? '', placeholder: 'opcional',
-            onchange: async (e) => { await mudar({ ultimoManual: lerNumero(e.target.value) }); desenhar(); },
-          })),
+      h('div', {},
+        h('h1', {}, r.titulo),
+        h('span', { className: 'suave' }, TIPOS[r.tipo] || r.tipo),
+        r.generos.length > 0 && h('div', { className: 'generos' }, r.generos.map((g) => h('span', {}, g))))),
+    h('div', { className: 'colunas' },
+      h('div', { className: 'coluna' },
+        h('section', { className: 'painel', 'aria-label': 'Seu progresso' },
+          h('div', { className: 'entre' }, concluido, restante),
+          barra,
+          h('div', { className: 'contador' },
+            h('button', { 'aria-label': 'Voltar um capítulo', onclick: () => mudar({ atual: Math.max(0, Math.ceil(r.atual) - 1) }) }, '−'),
+            campoAtual,
+            h('button', { 'aria-label': 'Avançar um capítulo', onclick: () => mudar({ atual: Math.floor(r.atual) + 1 }) }, '+')),
+          botaoProximo,
+          botaoEmDia),
+        h('section', { className: 'painel' },
+          h('div', { className: 'entre' }, h('span', {}, 'Último capítulo'), h('b', {}, String(ultimoCapitulo(r) ?? '?'))),
+          h('div', { className: 'entre' }, h('span', {}, 'Situação'),
+            h('select', { 'aria-label': 'Situação', onchange: (e) => mudar({ status: e.target.value }) }, opcoes(SITUACOES, r.status))),
+          h('p', { className: 'suave fontes' }, automatico
+            ? `Busca automática: ${r.ultimoAuto ?? 'sem número'} (${fontes}, ${quando(r.verificadoEm)})`
+            : 'Esta obra não está ligada à busca automática.'),
+          r.publicacao && h('p', { className: 'suave fontes texto' }, `Publicação: ${r.publicacao}`),
+          h('label', {}, 'Informar manualmente (vale o maior número)',
+            h('input', {
+              inputMode: 'decimal', value: r.ultimoManual ?? '', placeholder: 'opcional',
+              onchange: async (e) => { await mudar({ ultimoManual: lerNumero(e.target.value) }); desenhar(); },
+            })),
+          h('div', { className: 'linha' },
+            botaoVerificar,
+            h('a', { className: 'botao', href: `#/vincular/${r.id}` }, automatico ? 'Trocar vínculo' : 'Vincular')))),
+      h('div', { className: 'coluna' },
+        h('h2', {}, 'Sinopse'),
+        h('p', { className: 'texto' }, r.sinopse || 'Sem sinopse.'),
         h('div', { className: 'linha' },
-          botaoVerificar,
-          h('a', { className: 'botao', href: `#/vincular/${r.id}` }, automatico ? 'Trocar vínculo' : 'Vincular'))),
-      h('h2', {}, 'Sinopse'),
-      h('p', { className: 'texto' }, r.sinopse || 'Sem sinopse.'),
-      botaoTraduzir && h('div', { className: 'linha' }, botaoTraduzir),
-      h('div', { className: 'linha' },
-        h('a', { className: 'botao', href: `#/editar/${r.id}` }, 'Editar dados e capa'),
-        h('button', {
-          className: 'perigo',
-          onclick: async () => {
-            if (!confirm(`Remover "${r.titulo}" da estante?`)) return;
-            await gravar(r.id, { excluido: true });
-            location.replace('#/');
-          },
-        }, 'Remover'))));
+          botaoTraduzir,
+          enderecoSeguro(r.link) && h('a', { className: 'botao', href: r.link, target: '_blank', rel: 'noopener noreferrer' },
+            site ? `Ver no ${site}` : 'Ver na fonte'),
+          h('a', { className: 'botao', href: `#/editar/${r.id}` }, 'Editar dados e capa'),
+          h('button', {
+            className: 'perigo',
+            onclick: async () => {
+              if (!confirm(`Remover "${r.titulo}" da estante?`)) return;
+              await gravar(r.id, { excluido: true });
+              location.replace('#/');
+            },
+          }, 'Remover')))));
 }
 
 // ---------- Edição ----------
@@ -451,7 +600,7 @@ async function telaAjustes() {
   const botao = h('button', { className: 'principal', type: 'submit' }, 'Salvar e sincronizar');
 
   return h('form', {
-    className: 'coluna',
+    className: 'coluna estreita',
     onsubmit: async (e) => {
       e.preventDefault();
       const destino = { url: url.value.trim(), chave: chave.value.trim() };
@@ -495,28 +644,64 @@ async function telaAjustes() {
 
 // ---------- Navegação ----------
 
+const TELAS_DO_MENU = { adicionar: 'adicionar', vincular: 'adicionar', ajustes: 'ajustes', estante: 'estante', obra: 'estante', editar: 'estante' };
+
+// Marca onde você está e atualiza as contagens da barra lateral.
+async function atualizarMenu() {
+  const [, rota = '', id] = location.hash.split('/');
+  const registros = await ativos();
+  const lista = rota === 'estante' && Object.hasOwn(SITUACOES, id || '') ? id : '';
+  const atual = lista ? '' : TELAS_DO_MENU[rota] || 'painel';
+  for (const link of document.querySelectorAll('[data-menu]')) {
+    // No celular não há listas: "Estante" continua marcada ao ver uma delas.
+    const marcada = link.dataset.menu === atual
+      || (lista && link.dataset.menu === 'estante' && !matchMedia('(min-width: 900px)').matches);
+    if (marcada) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  document.getElementById('total').textContent = registros.length || '';
+  document.getElementById('listas').replaceChildren(...Object.entries(SITUACOES).map(([valor, rotulo]) => h('a', {
+    href: `#/estante/${valor}`,
+    'aria-current': lista === valor ? 'page' : undefined,
+  }, rotulo, h('b', {}, String(registros.filter((r) => r.status === valor).length)))));
+}
+
 let desenho = 0;
 async function desenhar() {
   // Encerra a digitação antes de ler os dados, para a nova tela já mostrar o valor salvo.
   if (tela.contains(document.activeElement)) document.activeElement.blur();
   const vez = ++desenho;
   const [, rota = '', id] = location.hash.split('/');
+  const daObra = ['obra', 'editar', 'vincular'].includes(rota);
   let conteudo;
   try {
-    const registro = id ? await banco.obter(id) : null;
-    if (id && (!registro || registro.excluido)) { location.replace('#/'); return; }
+    const registro = daObra && id ? await banco.obter(id) : null;
+    if (daObra && (!registro || registro.excluido)) { location.replace('#/'); return; }
     if (rota === 'adicionar') conteudo = await telaBusca();
     else if (rota === 'vincular') conteudo = await telaBusca(registro);
     else if (rota === 'obra') conteudo = await telaObra(registro);
     else if (rota === 'editar') conteudo = await telaEdicao(registro);
     else if (rota === 'ajustes') conteudo = await telaAjustes();
-    else conteudo = await telaEstante();
+    else if (rota === 'estante') conteudo = await telaEstante(id);
+    else conteudo = await telaPainel();
+    await atualizarMenu();
   } catch (e) {
     conteudo = h('p', { className: 'vazio' }, `Não foi possível abrir a tela: ${e.message}`);
   }
-  if (vez === desenho) tela.replaceChildren(...[conteudo].flat());
+  if (vez !== desenho) return;
+  document.body.dataset.tela = rota || 'painel';
+  tela.replaceChildren(...[conteudo].flat());
+  if (focarBusca && rota === 'estante') {
+    focarBusca = false;
+    document.getElementById('busca-estante')?.focus();
+  }
 }
 
+document.getElementById('lupa').addEventListener('click', () => {
+  focarBusca = true;
+  // Já na estante o endereço não muda, então o foco é aplicado aqui.
+  document.getElementById('busca-estante')?.focus();
+});
 window.addEventListener('hashchange', () => { desenhar(); window.scrollTo(0, 0); });
 window.addEventListener('online', () => sincronizarAgora());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) sincronizarAgora(); });

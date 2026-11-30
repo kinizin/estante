@@ -1,9 +1,9 @@
 // Permite abrir o app sem internet e guarda as capas já vistas.
-const APP = 'estante-app-v1';
+const APP = 'estante-app-v2';
 const CAPAS = 'estante-capas-v1';
 const ARQUIVOS = [
   './', 'index.html', 'estilo.css', 'manifest.webmanifest',
-  'js/app.js', 'js/modelo.js', 'js/banco.js', 'js/rede.js',
+  'js/app.js', 'js/modelo.js', 'js/banco.js', 'js/rede.js', 'js/icones.js',
   'icones/icone-192.png', 'icones/icone-512.png',
 ];
 
